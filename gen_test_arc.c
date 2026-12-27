@@ -3,7 +3,7 @@
  * reconstruction.
  *
  * Builds a valid ARC archive containing deterministic sample members for
- * methods 2, 3, 8, 9 and 10.
+ * methods 2, 3, 4, 8, 9 and 10.
  *
  * Usage: gen_test_arc [output.arc]
  */
@@ -473,6 +473,36 @@ static int lzw_encode_literals(const u8 *in, u32 len, int method,
     return !out->err;
 }
 
+/*
+ * Tiny method-4 encoder: a two-record Huffman tree with leaves 'A' (bit 0),
+ * 'B' (bits 1,0) and end-of-stream 0x100 (bits 1,1).
+ */
+static int method4_encode_ab(const u8 *in, u32 len, ByteBuf *out)
+{
+    LsbWriter w;
+    u32 i;
+
+    bb_putc(out, 2); bb_putc(out, 0);             /* n = 2 records */
+    bb_putc(out, 0xBE); bb_putc(out, 0xFF);       /* ~'A' = 0xFFBE */
+    bb_putc(out, 0x01); bb_putc(out, 0x00);       /* child record 1 */
+    bb_putc(out, 0xBD); bb_putc(out, 0xFF);       /* ~'B' = 0xFFBD */
+    bb_putc(out, 0xFF); bb_putc(out, 0xFE);       /* ~0x100 = 0xFEFF */
+
+    lsb_w_init(&w, out);
+    for (i = 0; i < len; i++) {
+        if (in[i] == 'A') {
+            lsb_w_put(&w, 0u, 1);
+        } else if (in[i] == 'B') {
+            lsb_w_put(&w, 1u, 2);
+        } else {
+            return 0;
+        }
+    }
+    lsb_w_put(&w, 3u, 2); /* end-of-stream symbol 0x100 */
+    lsb_w_finish(&w);
+    return !out->err;
+}
+
 typedef struct {
     ByteBuf *out;
     unsigned cur;
@@ -601,6 +631,11 @@ static u32 build_test_data(int kind, u8 *buf, u32 cap)
         for (i = 0; i < 256 && n < cap; i++) buf[n++] = (u8)i;
         for (i = 0; i < 100 && n < cap; i++) buf[n++] = 'Z';
         for (i = 0; i < 200 && n < cap; i++) buf[n++] = (u8)((i * 7u) & 0xFF);
+    } else if (kind == 4) {
+        n = cap > 600 ? 600 : cap;
+        for (i = 0; i < n; i++) {
+            buf[i] = ((i % 9) == 0 || (i % 17) == 0) ? (u8)'B' : (u8)'A';
+        }
     } else if (kind == 8) {
         unsigned x = 0x12345678u;
         n = cap > 1400 ? 1400 : cap;
@@ -698,6 +733,19 @@ int create_test_archive(const char *path)
         bb_free(&comp);
     }
 
+    /* method 4: squeezed (static Huffman tree) + RLE post-filter */
+    {
+        u32 n = build_test_data(4, orig, 4096);
+        bb_init(&comp);
+        if (!method4_encode_ab(orig, n, &comp) || comp.err ||
+            !write_arc_entry(fp, 4, "TEST4.BIN", orig, n,
+                             comp.data, comp.len)) {
+            bb_free(&comp);
+            goto done;
+        }
+        bb_free(&comp);
+    }
+
     /* method 8: LZW + RLE post-filter */
     {
         u32 n = build_test_data(8, orig, 4096);
@@ -754,6 +802,7 @@ done:
         printf("Created test archive: %s\r\n", path);
         printf("  TEST2.BIN   method 2  (stored)\r\n");
         printf("  TEST3.BIN   method 3  (packed)\r\n");
+        printf("  TEST4.BIN   method 4  (squeezed + packed)\r\n");
         printf("  TEST8.BIN   method 8  (crunched + packed)\r\n");
         printf("  TEST9.BIN   method 9  (crunched)\r\n");
         printf("  TEST10.BIN  method 10 (squashed + packed)\r\n");

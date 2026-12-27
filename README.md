@@ -5,13 +5,14 @@ unpacker, derived from the supplied OS/2 (`XARC.EXE.lst`) and DOS
 (`XARC-DOS.EXE.lst`) IDA disassembly listings.
 
 `gen_test_arc.c` is a separate standalone test archive generator. It creates
-an ARC archive containing deterministic sample members for methods 2, 3, 8,
+an ARC archive containing deterministic sample members for methods 2, 3, 4, 8,
 9 and 10.
 
 Supported compression methods:
 
 - method 2: stored (optionally garbled with `/g<password>`)
 - method 3: packed (0x90 RLE escape)
+- method 4: squeezed (static Huffman tree with 0x90 packed post-filter)
 - method 8: crunched LZW with packed post-filter
 - method 9: crunched LZW, non-packed
 - method 10: squashed LZSS with adaptive Huffman literals/lengths and static
@@ -79,6 +80,7 @@ Default output is `xarc_test.arc`. The generated archive contains:
 
 - `TEST2.BIN` method 2 stored
 - `TEST3.BIN` method 3 packed
+- `TEST4.BIN` method 4 squeezed + packed
 - `TEST8.BIN` method 8 crunched + packed
 - `TEST9.BIN` method 9 crunched
 - `TEST10.BIN` method 10 squashed + packed

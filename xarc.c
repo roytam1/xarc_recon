@@ -8,6 +8,7 @@
  * Supported compression methods:
  *   2  - stored (optionally garbled with a /g password)
  *   3  - packed (RLE escape 0x90)
+ *   4  - squeezed (static Huffman tree with packed post-filter)
  *   8  - crunched LZW with packed post-filter
  *   9  - crunched LZW, non-packed
  *   10 - squashed (LZSS + adaptive Huffman + static Huffman + packed filter)
@@ -824,6 +825,58 @@ static int method_lzw_decode(const u8 *comp, u32 complen, int method,
 }
 
 /* ------------------------------------------------------------------ */
+/* Method 4 - Squeezed (static Huffman tree + packed post-filter)     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Method 4 stream format (from PKUNPAK):
+ *   word n            number of internal tree records (n <= 256)
+ *   n * 4 bytes       records: two little-endian 16-bit child fields each
+ *   bit stream        LSB-first Huffman code bits
+ *
+ * A positive child field is the index of the next record (root is record 0).
+ * A negative field (bit 15 set) is a leaf: ~field is the symbol value; values
+ * above 0xFF (notably 0x100) terminate the stream.  Decoded bytes pass
+ * through the same 0x90 pack/RLE post-filter as methods 3, 8 and 10.
+ */
+static int method4_decode(const u8 *comp, u32 complen, RleFilter *rle)
+{
+    u16 n, rec, val, sym;
+    u32 header;
+    LsbReader br;
+
+    if (complen < 2) return 0;
+    n = (u16)(comp[0] | ((u16)comp[1] << 8));
+    if (n == 0 || n > 0x100) return 0;
+    header = 2u + (u32)n * 4u;
+    if (header > complen) return 0;
+    lsb_init(&br, comp + header, complen - header, 0);
+
+    for (;;) {
+        u32 steps = 0;
+        int bit;
+        rec = 0;
+        for (;;) {
+            u32 off;
+            bit = lsb_get(&br, 1);
+            if (bit < 0) return 0;
+            off = 2u + (u32)rec * 4u + (u32)bit * 2u;
+            val = (u16)(comp[off] | ((u16)comp[off + 1] << 8));
+            if (val & 0x8000) {
+                sym = (u16)(~val);
+                break;
+            }
+            rec = val;
+            if (rec >= n) return 0;
+            if (++steps > (u32)n + 16u) return 0;
+        }
+        if (sym & 0xFF00) break; /* end-of-stream leaf (usually 0x100) */
+        rle_putc(rle, sym);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* Archive extraction driver                                          */
 /* ------------------------------------------------------------------ */
 
@@ -945,6 +998,8 @@ static int extract_member(const u8 *comp, u32 csize, int method,
     } else if (method == 3) {
         u32 i;
         for (i = 0; i < csize; i++) rle_putc(&rle, comp[i]);
+    } else if (method == 4) {
+        ok = method4_decode(comp, csize, &rle);
     } else if (method == 8 || method == 9) {
         ok = method_lzw_decode(comp, csize, method, &sink, &rle);
     } else if (method == 10) {
@@ -969,6 +1024,19 @@ static int extract_member(const u8 *comp, u32 csize, int method,
         return 0;
     }
     return 1;
+}
+
+static const char *method_name(int method)
+{
+    switch (method) {
+    case 2:  return "stored";
+    case 3:  return "packed";
+    case 4:  return "squeezed";
+    case 8:  return "crunched (packed)";
+    case 9:  return "crunched";
+    case 10: return "squashed (packed)";
+    default: return "unknown";
+    }
 }
 
 static void usage(void)
@@ -1144,7 +1212,7 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        if (method != 2 && method != 3 && method != 8 &&
+        if (method != 2 && method != 3 && method != 4 && method != 8 &&
             method != 9 && method != 10) {
             if (!quiet_flag)
                 printf("\r\nThe compressed file contains unsupported data types.\r\n");
@@ -1199,7 +1267,8 @@ int main(int argc, char *argv[])
                 printf("      Extracting file: %s\r\n", outpath);
             }
         } else if (!quiet_flag) {
-            printf("      Testing file: %s\r\n", outpath);
+            printf("      Testing file: %s (method %d: %s)\r\n",
+                   outpath, method, method_name(method));
         }
 
         comp = (u8 *)malloc((size_t)(csize ? csize : 1));
