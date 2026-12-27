@@ -4,9 +4,12 @@
 unpacker, derived from the supplied OS/2 (`XARC.EXE.lst`) and DOS
 (`XARC-DOS.EXE.lst`) IDA disassembly listings.
 
-`gen_test_arc.c` is a separate standalone test archive generator. It creates
-an ARC archive containing deterministic sample members for methods 2, 3, 4, 8,
-9, 10 (both squashed and crushed) and 11 (distilled).
+`gen_test_arc.c` is a standalone archive creator and deterministic test
+archive generator. With no input files it creates a test archive containing
+sample members for methods 2, 3, 4, 8, 9, 10 (both squashed and crushed) and
+11 (distilled). With input files or directories it builds a general ARC/PAK
+archive with selectable compression methods, timestamps, directory records and
+optional header record.
 
 Supported compression methods:
 
@@ -76,7 +79,9 @@ xarc_c.exe ARC2PAK1.PAK /t
 xarc_c.exe INTRECHO.PAK /t
 ```
 
-## Standalone test archive generator
+## Archive creator / test archive generator
+
+Deterministic test archive mode (backward compatible):
 
 ```text
 gen_test_arc.exe [output.arc]
@@ -93,10 +98,43 @@ Default output is `xarc_test.arc`. The generated archive contains:
 - `TEST10C.BIN` method 10 crushed + packed
 - `TEST11.BIN` method 11 distilled
 
-Example:
+General archive creation:
+
+```text
+gen_test_arc.exe [options] <archive> <input> [<input> ...]
+```
+
+Inputs may be files or directories. Directories are added recursively with
+ARC directory records (`0x1E`/`0x1F`); their files are stored under the input
+directory name. Each member gets its file modification date/time and CRC-16.
+Input names are converted to DOS-style uppercase 8.3 names when needed.
+
+Options (`-` or `/` prefix):
+
+- `-m2`, `-m3`, `-m4`, `-m8`, `-m9`, `-m10`, `-m10c`, `-m11`
+  select the compression method; `-m10` is SEA squashed and `-m10c` is
+  NoGate PAK crushed. The default automatic mode chooses the smallest result
+  among methods 2, 3, 4 and 10 (squashed).
+- `-p` / `--path` preserve relative directory paths for individual file
+  inputs using directory records.
+- `-n` / `--no-header` omit the optional `0x14` archive header record.
+- `-o` / `--overwrite` overwrite an existing archive.
+- `-q` / `--quiet` suppress per-file messages.
+- `-h` / `--help` show command help.
+
+The encoder uses real RLE for method 3 and a real static Huffman tree + RLE
+for method 4. Methods 8, 9, 10 (squashed/crushed) and 11 currently use valid
+literal-only streams compatible with the corresponding decoders; they are
+intended for compatibility testing rather than strong LZ compression.
+
+Examples:
 
 ```text
 gen_test_arc.exe test.arc
 xarc_c.exe test.arc /t
 xarc_c.exe test.arc /o testout
+
+gen_test_arc.exe -o app.arc src\main.c src\util.c
+gen_test_arc.exe -o -m10c app.pak src\mydir
+gen_test_arc.exe -o -m11 -n dist.pak release\setup.exe
 ```

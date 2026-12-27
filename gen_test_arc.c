@@ -2,15 +2,40 @@
  * gen_test_arc.c - standalone test archive generator for the XARC C89
  * reconstruction.
  *
- * Builds a valid ARC archive containing deterministic sample members for
- * methods 2, 3, 4, 8, 9, 10 (both squashed and crushed) and 11 (distilled).
+ * With no input files (or a single output filename) it builds the
+ * deterministic test archive containing methods 2, 3, 4, 8, 9, 10 (squashed
+ * and crushed) and 11 (distilled).  With input files/directories it creates
+ * a general ARC/PAK archive with selectable compression methods.
  *
- * Usage: gen_test_arc [output.arc]
+ * Usage: gen_test_arc [options] [output.arc [input ...]]
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <time.h>
+#include <sys/stat.h>
+
+#if defined(_WIN32) || defined(_MSC_VER)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#if !defined(_WIN32) && !defined(_MSC_VER)
+#include <dirent.h>
+#include <unistd.h>
+#endif
+
+#if defined(_MSC_VER)
+#define STAT_STRUCT struct _stat
+#define STAT_FUNC _stat
+#else
+#define STAT_STRUCT struct stat
+#define STAT_FUNC stat
+#endif
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -366,6 +391,14 @@ static void bb_putc(ByteBuf *b, int c)
     b->data[b->len++] = (u8)c;
 }
 
+static int bb_append(ByteBuf *b, const u8 *data, u32 len)
+{
+    if (!bb_reserve(b, len)) return 0;
+    if (len != 0) memcpy(b->data + b->len, data, (size_t)len);
+    b->len += len;
+    return 1;
+}
+
 static u16 crc16_mem(const u8 *data, u32 len)
 {
     u16 c = 0;
@@ -390,6 +423,33 @@ static void rle_encode_buf(const u8 *in, u32 len, ByteBuf *out)
             if (run > 1) {
                 bb_putc(out, 0x90);
                 bb_putc(out, (int)run);
+            }
+        } else {
+            bb_putc(out, ch);
+            if (run > 1) {
+                bb_putc(out, 0x90);
+                bb_putc(out, (int)run);
+            }
+        }
+        i += run;
+    }
+}
+
+/* RLE prefilter variant for PAK crushed streams: the PAK 0x90 filter does
+ * not update its previous-byte state after a literal 90 00 pair, so runs of
+ * 0x90 must be emitted as repeated literal pairs rather than 90 N. */
+static void rle_encode_buf_pak(const u8 *in, u32 len, ByteBuf *out)
+{
+    u32 i = 0;
+    while (i < len) {
+        u8 ch = in[i];
+        u32 run = 1;
+        while (i + run < len && in[i + run] == ch && run < 255) run++;
+        if (ch == 0x90) {
+            u32 k;
+            for (k = 0; k < run; k++) {
+                bb_putc(out, 0x90);
+                bb_putc(out, 0x00);
             }
         } else {
             bb_putc(out, ch);
@@ -503,6 +563,171 @@ static int method4_encode_ab(const u8 *in, u32 len, ByteBuf *out)
     return !out->err;
 }
 
+/* General method-4 squeezed encoder: RLE prefilter + static Huffman tree. */
+static int method4_encode_static(const u8 *in, u32 len, ByteBuf *out)
+{
+    ByteBuf mid;
+    LsbWriter w;
+    static u32 freq[257];
+    static u32 hfreq[513];
+    static int hleft[513];
+    static int hright[513];
+    static int hparent[513];
+    static int hsym[513];
+    static int hrec[513];
+    static int recnode[256];
+    static int active[513];
+    static int leafnode[257];
+    int bits[257];
+    int node_count, sym_count, active_count, rec_count;
+    int root, i, ok;
+    u32 sym;
+
+    bb_init(&mid);
+    rle_encode_buf(in, len, &mid);
+    if (mid.err) {
+        bb_free(&mid);
+        return 0;
+    }
+
+    for (i = 0; i < 257; i++) {
+        freq[i] = 0;
+        leafnode[i] = -1;
+    }
+    for (i = 0; i < (int)mid.len; i++) freq[mid.data[i]]++;
+    freq[256] = 1; /* end-of-stream marker */
+
+    node_count = 0;
+    sym_count = 0;
+    for (i = 0; i < 257; i++) {
+        if (freq[i] != 0) {
+            int nd = node_count++;
+            hfreq[nd] = freq[i];
+            hleft[nd] = -1;
+            hright[nd] = -1;
+            hparent[nd] = -1;
+            hsym[nd] = i;
+            active[nd] = 1;
+            leafnode[i] = nd;
+            sym_count++;
+        }
+    }
+
+    if (sym_count == 1) {
+        /* Empty prefiltered stream: one record with two EOF leaves. */
+        u16 v = (u16)(~0x100u);
+        bb_putc(out, 1);
+        bb_putc(out, 0);
+        bb_putc(out, (int)(v & 0xFF));
+        bb_putc(out, (int)((v >> 8) & 0xFF));
+        bb_putc(out, (int)(v & 0xFF));
+        bb_putc(out, (int)((v >> 8) & 0xFF));
+        lsb_w_init(&w, out);
+        lsb_w_put(&w, 0u, 1);
+        lsb_w_finish(&w);
+        bb_free(&mid);
+        return !out->err;
+    }
+
+    active_count = sym_count;
+    while (active_count > 1) {
+        int a = -1;
+        int b = -1;
+        int nd;
+        for (i = 0; i < node_count; i++) {
+            if (!active[i]) continue;
+            if (a < 0 || hfreq[i] < hfreq[a]) {
+                if (a >= 0) b = a;
+                a = i;
+            } else if (b < 0 || hfreq[i] < hfreq[b]) {
+                b = i;
+            }
+        }
+        nd = node_count++;
+        hfreq[nd] = hfreq[a] + hfreq[b];
+        hleft[nd] = a;
+        hright[nd] = b;
+        hparent[nd] = -1;
+        hsym[nd] = -1;
+        hparent[a] = nd;
+        hparent[b] = nd;
+        active[a] = 0;
+        active[b] = 0;
+        active[nd] = 1;
+        active_count--;
+    }
+    root = node_count - 1;
+
+    rec_count = 0;
+    recnode[rec_count] = root;
+    hrec[root] = 0;
+    rec_count = 1;
+    for (i = 0; i < rec_count; i++) {
+        int nd = recnode[i];
+        int lc = hleft[nd];
+        int rc = hright[nd];
+        if (lc >= 0 && hsym[lc] < 0) {
+            if (rec_count >= 256) {
+                bb_free(&mid);
+                return 0;
+            }
+            hrec[lc] = rec_count;
+            recnode[rec_count++] = lc;
+        }
+        if (rc >= 0 && hsym[rc] < 0) {
+            if (rec_count >= 256) {
+                bb_free(&mid);
+                return 0;
+            }
+            hrec[rc] = rec_count;
+            recnode[rec_count++] = rc;
+        }
+    }
+    if (rec_count < 1 || rec_count > 0x100) {
+        bb_free(&mid);
+        return 0;
+    }
+
+    bb_putc(out, rec_count & 0xFF);
+    bb_putc(out, (rec_count >> 8) & 0xFF);
+    for (i = 0; i < rec_count; i++) {
+        int nd = recnode[i];
+        int lc = hleft[nd];
+        int rc = hright[nd];
+        u16 lv = (hsym[lc] >= 0) ? (u16)(~(u16)hsym[lc]) : (u16)hrec[lc];
+        u16 rv = (hsym[rc] >= 0) ? (u16)(~(u16)hsym[rc]) : (u16)hrec[rc];
+        bb_putc(out, (int)(lv & 0xFF));
+        bb_putc(out, (int)((lv >> 8) & 0xFF));
+        bb_putc(out, (int)(rv & 0xFF));
+        bb_putc(out, (int)((rv >> 8) & 0xFF));
+    }
+
+    lsb_w_init(&w, out);
+    for (i = 0; i < (int)mid.len + 1; i++) {
+        int nd;
+        int depth = 0;
+        sym = (i < (int)mid.len) ? (u32)mid.data[i] : 256u;
+        nd = leafnode[sym];
+        if (nd < 0) {
+            bb_free(&mid);
+            return 0;
+        }
+        while (hparent[nd] >= 0) {
+            int p = hparent[nd];
+            bits[depth++] = (hright[p] == nd) ? 1 : 0;
+            nd = p;
+        }
+        while (depth > 0) {
+            depth--;
+            lsb_w_put(&w, (u32)bits[depth], 1);
+        }
+    }
+    lsb_w_finish(&w);
+    bb_free(&mid);
+    ok = !out->err;
+    return ok;
+}
+
 typedef struct {
     ByteBuf *out;
     unsigned cur;
@@ -601,10 +826,12 @@ static int method10c_encode_literals(const u8 *in, u32 len, ByteBuf *out)
         lsb_w_put(&w, 0u, 1);
         lsb_w_put(&w, (u32)b, 8);
         if (have_prev) {
-            node_count++;
-            if (node_count >= limit) {
-                shift++;
-                limit = 1u << shift;
+            if (node_count < 0x1EFF) {
+                node_count++;
+                if (node_count >= limit) {
+                    shift++;
+                    limit = 1u << shift;
+                }
             }
         }
         have_prev = 1;
@@ -712,9 +939,10 @@ static int method11_encode_literals(const u8 *in, u32 len, ByteBuf *out)
     return !out->err;
 }
 
-static int write_arc_entry(FILE *fp, int method, const char *name,
-                           const u8 *orig, u32 origlen,
-                           const u8 *comp, u32 complen)
+static int write_arc_entry_dt(FILE *fp, int method, const char *name,
+                              const u8 *orig, u32 origlen,
+                              const u8 *comp, u32 complen,
+                              u16 dosdate, u16 dostime)
 {
     u8 hdr[29];
     size_t nl;
@@ -729,8 +957,10 @@ static int write_arc_entry(FILE *fp, int method, const char *name,
     hdr[16] = (u8)((complen >> 8) & 0xFF);
     hdr[17] = (u8)((complen >> 16) & 0xFF);
     hdr[18] = (u8)((complen >> 24) & 0xFF);
-    hdr[19] = 0x30; hdr[20] = 0x16; /* date 0x1630 */
-    hdr[21] = 0x80; hdr[22] = 0x99; /* time 0x9980 */
+    hdr[19] = (u8)(dosdate & 0xFF);
+    hdr[20] = (u8)((dosdate >> 8) & 0xFF);
+    hdr[21] = (u8)(dostime & 0xFF);
+    hdr[22] = (u8)((dostime >> 8) & 0xFF);
     {
         u16 crc = crc16_mem(orig, origlen);
         hdr[23] = (u8)(crc & 0xFF);
@@ -744,6 +974,762 @@ static int write_arc_entry(FILE *fp, int method, const char *name,
     if (fwrite(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) return 0;
     if (complen != 0 && fwrite(comp, 1, (size_t)complen, fp) != (size_t)complen)
         return 0;
+    return 1;
+}
+
+static int write_arc_entry(FILE *fp, int method, const char *name,
+                           const u8 *orig, u32 origlen,
+                           const u8 *comp, u32 complen)
+{
+    return write_arc_entry_dt(fp, method, name, orig, origlen, comp, complen,
+                              0x1630, 0x9980);
+}
+
+static int write_archive_header_record(FILE *fp);
+
+#define SEL_AUTO 0
+#define SEL_M10C 110
+
+#define CREATOR_PATH_MAX 2048
+
+#if defined(_WIN32) || defined(_MSC_VER)
+#define CREATOR_FS_SEP '\\'
+#else
+#define CREATOR_FS_SEP '/'
+#endif
+
+static int creator_strieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int creator_parse_method(const char *s, int *sel)
+{
+    if (creator_strieq(s, "2")) { *sel = 2; return 1; }
+    if (creator_strieq(s, "3")) { *sel = 3; return 1; }
+    if (creator_strieq(s, "4")) { *sel = 4; return 1; }
+    if (creator_strieq(s, "8")) { *sel = 8; return 1; }
+    if (creator_strieq(s, "9")) { *sel = 9; return 1; }
+    if (creator_strieq(s, "10") || creator_strieq(s, "squashed")) {
+        *sel = 10;
+        return 1;
+    }
+    if (creator_strieq(s, "10c") || creator_strieq(s, "c") ||
+        creator_strieq(s, "crushed")) {
+        *sel = SEL_M10C;
+        return 1;
+    }
+    if (creator_strieq(s, "11") || creator_strieq(s, "distilled")) {
+        *sel = 11;
+        return 1;
+    }
+    return 0;
+}
+
+static void creator_usage(void)
+{
+    printf("ARC/PAK archive creator and deterministic test archive generator\r\n");
+    printf("Usage:\r\n");
+    printf("  gen_test_arc [output.arc]\r\n");
+    printf("      Create a deterministic test archive (default: xarc_test.arc).\r\n");
+    printf("  gen_test_arc [options] <archive> <input> [<input> ...]\r\n");
+    printf("      Create an archive from files and/or directories.\r\n");
+    printf("Options (use '-' or '/' as prefix):\r\n");
+    printf("  -m2 -m3 -m4 -m8 -m9 -m10 -m10c -m11\r\n");
+    printf("      Compression method (-m10 squashed, -m10c PAK crushed);\r\n");
+    printf("      default is automatic selection.\r\n");
+    printf("  -p, --path       Preserve relative directories for file inputs\r\n");
+    printf("  -n, --no-header  Omit the 0x14 archive header record\r\n");
+    printf("  -o, --overwrite  Overwrite an existing archive\r\n");
+    printf("  -q, --quiet      Suppress per-file messages\r\n");
+    printf("  -h, --help       Show this help\r\n");
+}
+
+static int creator_path_is_absolute(const char *p)
+{
+    if (p[0] == '/' || p[0] == '\\') return 1;
+    if (isalpha((unsigned char)p[0]) && p[1] == ':') return 1;
+    return 0;
+}
+
+static void creator_format_component(const char *s, size_t len, char out[14])
+{
+    size_t i;
+    size_t o = 0;
+    if (len <= 12) {
+        for (i = 0; i < len && o < 13; i++) {
+            out[o++] = (char)toupper((unsigned char)s[i]);
+        }
+    } else {
+        size_t dot = len;
+        size_t base;
+        size_t ext;
+        for (i = len; i > 0; i--) {
+            if (s[i - 1] == '.') {
+                dot = i - 1;
+                break;
+            }
+        }
+        if (dot < len) {
+            base = dot;
+            ext = len - dot - 1;
+        } else {
+            base = len;
+            ext = 0;
+        }
+        if (base > 8) base = 8;
+        for (i = 0; i < base && o < 12; i++) {
+            out[o++] = (char)toupper((unsigned char)s[i]);
+        }
+        if (ext > 0) {
+            if (ext > 3) ext = 3;
+            if (o < 12) out[o++] = '.';
+            for (i = 0; i < ext && o < 12; i++) {
+                out[o++] = (char)toupper((unsigned char)s[dot + 1 + i]);
+            }
+        }
+    }
+    if (o == 0) out[o++] = '_';
+    out[o] = '\0';
+}
+
+static int creator_append_component(char *out, size_t outsz, size_t *pos,
+                                    const char *comp)
+{
+    size_t l = strlen(comp);
+    if (*pos != 0) {
+        if (*pos + 1 >= outsz) return 0;
+        out[(*pos)++] = '/';
+    }
+    if (*pos + l >= outsz) return 0;
+    memcpy(out + *pos, comp, l);
+    *pos += l;
+    out[*pos] = '\0';
+    return 1;
+}
+
+static int creator_basename_component(const char *path, char out[14])
+{
+    size_t start = 0;
+    size_t end = strlen(path);
+    size_t b;
+    size_t i;
+
+    while (end > start && (path[end - 1] == '/' || path[end - 1] == '\\')) {
+        end--;
+    }
+    if (end > start + 1 && isalpha((unsigned char)path[start]) &&
+        path[start + 1] == ':') {
+        start += 2;
+    }
+    b = start;
+    for (i = start; i < end; i++) {
+        if (path[i] == '/' || path[i] == '\\') b = i + 1;
+    }
+    if (b >= end) return 0;
+    creator_format_component(path + b, end - b, out);
+    return 1;
+}
+
+static int creator_build_arc_path(const char *input, int preserve,
+                                  char *out, size_t outsz)
+{
+    size_t pos = 0;
+    size_t i = 0;
+    out[0] = '\0';
+
+    if (!preserve || creator_path_is_absolute(input)) {
+        char comp[14];
+        if (!creator_basename_component(input, comp)) return 0;
+        return creator_append_component(out, outsz, &pos, comp);
+    }
+
+    while (input[i]) {
+        size_t start;
+        size_t len;
+        char comp[14];
+        while (input[i] == '/' || input[i] == '\\') i++;
+        if (!input[i]) break;
+        start = i;
+        while (input[i] && input[i] != '/' && input[i] != '\\') i++;
+        len = i - start;
+        if (len == 1 && input[start] == '.') continue;
+        if (len == 2 && input[start] == '.' && input[start + 1] == '.') {
+            return 0;
+        }
+        creator_format_component(input + start, len, comp);
+        if (!creator_append_component(out, outsz, &pos, comp)) return 0;
+    }
+    return pos > 0;
+}
+
+static int creator_fs_join(char *out, size_t outsz, const char *dir,
+                           const char *name)
+{
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    size_t need = dl + 1 + nl + 1;
+    if (need > outsz) return 0;
+    memcpy(out, dir, dl);
+    if (dl > 0 && dir[dl - 1] != '/' && dir[dl - 1] != '\\') {
+        out[dl++] = CREATOR_FS_SEP;
+    }
+    memcpy(out + dl, name, nl + 1);
+    return 1;
+}
+
+static int creator_arc_join(char *out, size_t outsz, const char *dir,
+                            const char *name)
+{
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    size_t need = dl + 1 + nl + 1;
+    if (need > outsz) return 0;
+    memcpy(out, dir, dl);
+    if (dl > 0) out[dl++] = '/';
+    memcpy(out + dl, name, nl + 1);
+    return 1;
+}
+
+static int creator_path_is_directory(const char *path, int *exists)
+{
+#if defined(_WIN32) || defined(_MSC_VER)
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == (DWORD)(-1)) {
+        *exists = 0;
+        return 0;
+    }
+    *exists = 1;
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+#else
+    STAT_STRUCT st;
+    if (STAT_FUNC(path, &st) != 0) {
+        *exists = 0;
+        return 0;
+    }
+    *exists = 1;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+#endif
+}
+
+static void creator_get_timestamp(const char *path, u16 *dosdate, u16 *dostime)
+{
+    time_t t = time(NULL);
+    STAT_STRUCT st;
+    struct tm *lt;
+    int year;
+
+    if (STAT_FUNC(path, &st) == 0) t = st.st_mtime;
+    lt = localtime(&t);
+    if (lt == NULL) {
+        *dosdate = (u16)((1 << 5) | 1);
+        *dostime = 0;
+        return;
+    }
+    year = lt->tm_year + 1900;
+    if (year < 1980) year = 1980;
+    if (year > 2107) year = 2107;
+    *dosdate = (u16)(((year - 1980) << 9) |
+                     ((lt->tm_mon + 1) << 5) | lt->tm_mday);
+    *dostime = (u16)((lt->tm_hour << 11) |
+                     (lt->tm_min << 5) | (lt->tm_sec / 2));
+}
+
+static int creator_read_file(const char *path, ByteBuf *out)
+{
+    FILE *fp;
+    u8 tmp[8192];
+    size_t n;
+
+    bb_init(out);
+    fp = fopen(path, "rb");
+    if (fp == NULL) return 0;
+    while ((n = fread(tmp, 1, sizeof(tmp), fp)) > 0) {
+        if (!bb_append(out, tmp, (u32)n)) {
+            fclose(fp);
+            bb_free(out);
+            return 0;
+        }
+    }
+    if (ferror(fp)) {
+        fclose(fp);
+        bb_free(out);
+        return 0;
+    }
+    fclose(fp);
+    return 1;
+}
+
+static int creator_encode_one(const u8 *orig, u32 len, int sel,
+                              ByteBuf *out, int *method)
+{
+    ByteBuf mid;
+    int ok = 0;
+    int meth = sel;
+
+    bb_init(out);
+    if (sel == 2) {
+        if (bb_append(out, orig, len)) ok = !out->err;
+        meth = 2;
+    } else if (sel == 3) {
+        rle_encode_buf(orig, len, out);
+        ok = !out->err;
+        meth = 3;
+    } else if (sel == 4) {
+        ok = method4_encode_static(orig, len, out);
+        meth = 4;
+    } else if (sel == 8) {
+        bb_init(&mid);
+        rle_encode_buf(orig, len, &mid);
+        if (!mid.err && lzw_encode_literals(mid.data, mid.len, 8, 12, out)) {
+            ok = !out->err;
+        }
+        meth = 8;
+        bb_free(&mid);
+    } else if (sel == 9) {
+        ok = lzw_encode_literals(orig, len, 9, 13, out);
+        meth = 9;
+    } else if (sel == 10) {
+        bb_init(&mid);
+        rle_encode_buf(orig, len, &mid);
+        if (!mid.err &&
+            method10_encode_literals(mid.data, mid.len, out)) {
+            ok = !out->err;
+        }
+        meth = 10;
+        bb_free(&mid);
+    } else if (sel == SEL_M10C) {
+        bb_init(&mid);
+        rle_encode_buf_pak(orig, len, &mid);
+        if (!mid.err &&
+            method10c_encode_literals(mid.data, mid.len, out)) {
+            ok = !out->err;
+        }
+        meth = 10;
+        bb_free(&mid);
+    } else if (sel == 11) {
+        ok = method11_encode_literals(orig, len, out);
+        meth = 11;
+    } else {
+        return 0;
+    }
+
+    if (!ok || out->err) {
+        bb_free(out);
+        return 0;
+    }
+    *method = meth;
+    return 1;
+}
+
+static int creator_encode_auto(const u8 *orig, u32 len, ByteBuf *out,
+                               int *method)
+{
+    static const int candidates[4] = { 2, 3, 4, 10 };
+    ByteBuf best;
+    ByteBuf tmp;
+    int have_best = 0;
+    int best_method = 2;
+    int i;
+
+    bb_init(&best);
+    for (i = 0; i < 4; i++) {
+        int m = 0;
+        bb_init(&tmp);
+        if (creator_encode_one(orig, len, candidates[i], &tmp, &m)) {
+            if (!have_best || tmp.len < best.len) {
+                if (have_best) bb_free(&best);
+                best = tmp;
+                bb_init(&tmp);
+                best_method = m;
+                have_best = 1;
+            } else {
+                bb_free(&tmp);
+            }
+        }
+    }
+    if (!have_best) return 0;
+    *out = best;
+    *method = best_method;
+    return 1;
+}
+
+static int creator_write_directory_entry(FILE *fp, const char *name,
+                                         u16 dosdate, u16 dostime)
+{
+    u8 hdr[29];
+    size_t nl;
+
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 0x1A;
+    hdr[1] = 0x1E;
+    nl = strlen(name);
+    if (nl > 13) nl = 13;
+    memcpy(hdr + 2, name, nl);
+    hdr[19] = (u8)(dosdate & 0xFF);
+    hdr[20] = (u8)((dosdate >> 8) & 0xFF);
+    hdr[21] = (u8)(dostime & 0xFF);
+    hdr[22] = (u8)((dostime >> 8) & 0xFF);
+    return fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr);
+}
+
+static int creator_write_dir_pop(FILE *fp)
+{
+    return fputc(0x1A, fp) != EOF && fputc(0x1F, fp) != EOF;
+}
+
+static int creator_emit_dirs(FILE *fp, const char *arc_path, int include_last,
+                             u16 dosdate, u16 dostime, int *depth)
+{
+    size_t len = strlen(arc_path);
+    size_t i = 0;
+    int ncomp = 0;
+    int emit_count;
+    int done = 0;
+
+    if (len == 0) return 1;
+    ncomp = 1;
+    for (i = 0; i < len; i++) {
+        if (arc_path[i] == '/') ncomp++;
+    }
+    emit_count = include_last ? ncomp : (ncomp - 1);
+    i = 0;
+    while (arc_path[i] && done < emit_count) {
+        size_t start = i;
+        size_t clen;
+        char name[14];
+        while (arc_path[i] && arc_path[i] != '/') i++;
+        clen = i - start;
+        if (clen > 0 && clen < 13) {
+            memcpy(name, arc_path + start, clen);
+            name[clen] = '\0';
+            if (!creator_write_directory_entry(fp, name, dosdate, dostime)) {
+                return 0;
+            }
+            (*depth)++;
+            done++;
+        }
+        if (arc_path[i] == '/') i++;
+    }
+    return done == emit_count;
+}
+
+static int creator_process_file_entry(FILE *fp, const char *fs_path,
+                                      const char *member_name,
+                                      const char *display_name, int sel,
+                                      int quiet, int *count)
+{
+    ByteBuf orig;
+    ByteBuf comp;
+    u16 dosdate;
+    u16 dostime;
+    int method;
+    int ok;
+
+    if (!creator_read_file(fs_path, &orig)) {
+        printf("\r\nUnable to read input file: %s\r\n", fs_path);
+        return 0;
+    }
+    if (sel == SEL_AUTO) {
+        ok = creator_encode_auto(orig.data, orig.len, &comp, &method);
+    } else {
+        ok = creator_encode_one(orig.data, orig.len, sel, &comp, &method);
+    }
+    if (!ok) {
+        printf("\r\nUnable to encode input file: %s\r\n", fs_path);
+        bb_free(&orig);
+        return 0;
+    }
+    creator_get_timestamp(fs_path, &dosdate, &dostime);
+    if (!write_arc_entry_dt(fp, method, member_name, orig.data, orig.len,
+                            comp.data, comp.len, dosdate, dostime)) {
+        bb_free(&orig);
+        bb_free(&comp);
+        return 0;
+    }
+    if (!quiet) {
+        printf("  %-13s method %2d  %8lu -> %8lu bytes\r\n",
+               display_name, method,
+               (unsigned long)orig.len, (unsigned long)comp.len);
+    }
+    (*count)++;
+    bb_free(&orig);
+    bb_free(&comp);
+    return 1;
+}
+
+static int creator_recurse_dir(FILE *fp, const char *fs_dir,
+                               const char *arc_dir, int sel, int quiet,
+                               int *count)
+{
+#if defined(_WIN32) || defined(_MSC_VER)
+    char pattern[CREATOR_PATH_MAX];
+    char child_fs[CREATOR_PATH_MAX];
+    char display[CREATOR_PATH_MAX];
+    char comp[14];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int ok = 1;
+
+    if (!creator_fs_join(pattern, sizeof(pattern), fs_dir, "*")) return 0;
+    h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        creator_format_component(fd.cFileName, strlen(fd.cFileName), comp);
+        if (!creator_fs_join(child_fs, sizeof(child_fs), fs_dir,
+                             fd.cFileName)) {
+            ok = 0;
+            break;
+        }
+        if (!creator_arc_join(display, sizeof(display), arc_dir, comp)) {
+            ok = 0;
+            break;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            u16 dd;
+            u16 dt;
+            creator_get_timestamp(child_fs, &dd, &dt);
+            if (!creator_write_directory_entry(fp, comp, dd, dt)) {
+                ok = 0;
+                break;
+            }
+            if (!creator_recurse_dir(fp, child_fs, display, sel, quiet,
+                                     count)) {
+                ok = 0;
+                break;
+            }
+            if (!creator_write_dir_pop(fp)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            if (!creator_process_file_entry(fp, child_fs, comp, display,
+                                            sel, quiet, count)) {
+                ok = 0;
+                break;
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+#else
+    char child_fs[CREATOR_PATH_MAX];
+    char display[CREATOR_PATH_MAX];
+    char comp[14];
+    DIR *d;
+    struct dirent *de;
+    int ok = 1;
+
+    d = opendir(fs_dir);
+    if (d == NULL) return 0;
+    while ((de = readdir(d)) != NULL) {
+        STAT_STRUCT st;
+        if (strcmp(de->d_name, ".") == 0 ||
+            strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        if (!creator_fs_join(child_fs, sizeof(child_fs), fs_dir,
+                             de->d_name)) {
+            ok = 0;
+            break;
+        }
+        if (STAT_FUNC(child_fs, &st) != 0) {
+            ok = 0;
+            break;
+        }
+        creator_format_component(de->d_name, strlen(de->d_name), comp);
+        if (!creator_arc_join(display, sizeof(display), arc_dir, comp)) {
+            ok = 0;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            u16 dd;
+            u16 dt;
+            creator_get_timestamp(child_fs, &dd, &dt);
+            if (!creator_write_directory_entry(fp, comp, dd, dt)) {
+                ok = 0;
+                break;
+            }
+            if (!creator_recurse_dir(fp, child_fs, display, sel, quiet,
+                                     count)) {
+                ok = 0;
+                break;
+            }
+            if (!creator_write_dir_pop(fp)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            if (!creator_process_file_entry(fp, child_fs, comp, display,
+                                            sel, quiet, count)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return ok;
+#endif
+}
+
+static int creator_process_directory_input(FILE *fp, const char *fs_dir,
+                                           int preserve, int sel, int quiet,
+                                           int *count)
+{
+    char arc_path[CREATOR_PATH_MAX];
+    char root_comp[14];
+    u16 dosdate;
+    u16 dostime;
+    int depth = 0;
+
+    if (preserve) {
+        if (!creator_build_arc_path(fs_dir, 1, arc_path, sizeof(arc_path))) {
+            return 0;
+        }
+    } else {
+        if (!creator_basename_component(fs_dir, root_comp)) return 0;
+        strcpy(arc_path, root_comp);
+    }
+    creator_get_timestamp(fs_dir, &dosdate, &dostime);
+    if (!creator_emit_dirs(fp, arc_path, 1, dosdate, dostime, &depth)) {
+        return 0;
+    }
+    if (!creator_recurse_dir(fp, fs_dir, arc_path, sel, quiet, count)) {
+        return 0;
+    }
+    while (depth > 0) {
+        if (!creator_write_dir_pop(fp)) return 0;
+        depth--;
+    }
+    return 1;
+}
+
+static int creator_process_single_input(FILE *fp, const char *fs_path,
+                                        int preserve, int sel, int quiet,
+                                        int *count)
+{
+    char arc_path[CREATOR_PATH_MAX];
+    char *slash;
+    int depth = 0;
+    u16 dosdate;
+    u16 dostime;
+
+    if (!creator_build_arc_path(fs_path, preserve, arc_path,
+                                sizeof(arc_path))) {
+        printf("\r\nInvalid input path: %s\r\n", fs_path);
+        return 0;
+    }
+    creator_get_timestamp(fs_path, &dosdate, &dostime);
+    if (!creator_emit_dirs(fp, arc_path, 0, dosdate, dostime, &depth)) {
+        return 0;
+    }
+    slash = strrchr(arc_path, '/');
+    if (!creator_process_file_entry(fp, fs_path,
+                                    slash ? slash + 1 : arc_path,
+                                    arc_path, sel, quiet, count)) {
+        return 0;
+    }
+    while (depth > 0) {
+        if (!creator_write_dir_pop(fp)) return 0;
+        depth--;
+    }
+    return 1;
+}
+
+static int creator_create_archive(const char *archive, char **inputs,
+                                  int ninputs, int sel, int preserve,
+                                  int header_flag, int overwrite, int quiet)
+{
+    FILE *fp;
+    FILE *test;
+    char *tmp;
+    size_t alen;
+    int ok = 1;
+    int count = 0;
+    int i;
+
+    test = fopen(archive, "rb");
+    if (test != NULL) {
+        fclose(test);
+        if (!overwrite) {
+            printf("\r\nArchive already exists (use /o to overwrite): %s\r\n",
+                   archive);
+            return 0;
+        }
+    }
+
+    alen = strlen(archive);
+    tmp = (char *)malloc(alen + 5);
+    if (tmp == NULL) {
+        printf("\r\nNot enough memory\r\n");
+        return 0;
+    }
+    memcpy(tmp, archive, alen);
+    memcpy(tmp + alen, ".tmp", 5);
+    remove(tmp);
+    fp = fopen(tmp, "wb");
+    if (fp == NULL) {
+        printf("\r\nUnable to create archive: %s\r\n", archive);
+        free(tmp);
+        return 0;
+    }
+
+    if (header_flag && !write_archive_header_record(fp)) ok = 0;
+
+    for (i = 0; i < ninputs && ok; i++) {
+        int exists = 0;
+        int isdir = creator_path_is_directory(inputs[i], &exists);
+        if (!exists) {
+            printf("\r\nInput not found: %s\r\n", inputs[i]);
+            ok = 0;
+            break;
+        }
+        if (isdir) {
+            if (!creator_process_directory_input(fp, inputs[i], preserve,
+                                                 sel, quiet, &count)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            if (!creator_process_single_input(fp, inputs[i], preserve, sel,
+                                              quiet, &count)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+
+    if (ok) {
+        if (fputc(0x1A, fp) == EOF || fputc(0x00, fp) == EOF) ok = 0;
+    }
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok) {
+        remove(tmp);
+        free(tmp);
+        printf("\r\nFailed to create archive: %s\r\n", archive);
+        return 0;
+    }
+    remove(archive);
+    if (rename(tmp, archive) != 0) {
+        remove(tmp);
+        free(tmp);
+        printf("\r\nUnable to finalize archive: %s\r\n", archive);
+        return 0;
+    }
+    free(tmp);
+    if (!quiet) {
+        printf("Created archive: %s (%d file%s)\r\n",
+               archive, count, (count == 1) ? "" : "s");
+    }
     return 1;
 }
 
@@ -949,7 +1935,7 @@ int create_test_archive(const char *path)
     {
         u32 n = build_test_data(12, orig, 4096);
         bb_init(&mid); bb_init(&comp);
-        rle_encode_buf(orig, n, &mid);
+        rle_encode_buf_pak(orig, n, &mid);
         if (mid.err ||
             !method10c_encode_literals(mid.data, mid.len, &comp) ||
             comp.err ||
@@ -1000,6 +1986,101 @@ done:
 
 int main(int argc, char *argv[])
 {
-    const char *out = (argc > 1) ? argv[1] : "xarc_test.arc";
-    return create_test_archive(out) ? 0 : 1;
+    const char *archive = NULL;
+    char **inputs;
+    int ninputs = 0;
+    int sel = SEL_AUTO;
+    int preserve = 0;
+    int header_flag = 1;
+    int overwrite = 0;
+    int quiet = 0;
+    int force_test = 0;
+    int i;
+    int ok;
+
+    inputs = (char **)malloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    if (inputs == NULL) {
+        printf("\r\nNot enough memory\r\n");
+        return 1;
+    }
+
+    for (i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0 ||
+            strcmp(a, "/h") == 0 || strcmp(a, "/?") == 0) {
+            creator_usage();
+            free(inputs);
+            return 0;
+        }
+        if (strcmp(a, "--test") == 0 || strcmp(a, "-t") == 0 ||
+            strcmp(a, "/t") == 0) {
+            force_test = 1;
+            continue;
+        }
+        if (strcmp(a, "-p") == 0 || strcmp(a, "--path") == 0 ||
+            strcmp(a, "/p") == 0) {
+            preserve = 1;
+            continue;
+        }
+        if (strcmp(a, "-f") == 0 || strcmp(a, "--flat") == 0 ||
+            strcmp(a, "/f") == 0) {
+            preserve = 0;
+            continue;
+        }
+        if (strcmp(a, "-n") == 0 || strcmp(a, "--no-header") == 0 ||
+            strcmp(a, "/n") == 0) {
+            header_flag = 0;
+            continue;
+        }
+        if (strcmp(a, "-o") == 0 || strcmp(a, "--overwrite") == 0 ||
+            strcmp(a, "/o") == 0) {
+            overwrite = 1;
+            continue;
+        }
+        if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0 ||
+            strcmp(a, "/q") == 0) {
+            quiet = 1;
+            continue;
+        }
+        if ((a[0] == '-' || a[0] == '/') &&
+            (a[1] == 'm' || a[1] == 'M')) {
+            int ms = 0;
+            if (creator_parse_method(a + 2, &ms)) {
+                sel = ms;
+                continue;
+            }
+            if (a[0] == '-') {
+                printf("Unknown method option: %s\r\n", a);
+                free(inputs);
+                return 1;
+            }
+        }
+        if (a[0] == '-' && a[1] != '\0') {
+            printf("Unknown option: %s\r\n", a);
+            free(inputs);
+            return 1;
+        }
+        if (archive == NULL) {
+            archive = a;
+        } else {
+            inputs[ninputs++] = a;
+        }
+    }
+
+    if (ninputs == 0) {
+        if (archive == NULL) archive = "xarc_test.arc";
+        ok = create_test_archive(archive);
+        free(inputs);
+        return ok ? 0 : 1;
+    }
+    if (force_test) {
+        printf("\r\n--test cannot be combined with input files\r\n");
+        free(inputs);
+        return 1;
+    }
+
+    ok = creator_create_archive(archive, inputs, ninputs, sel, preserve,
+                                header_flag, overwrite, quiet);
+    free(inputs);
+    return ok ? 0 : 1;
 }

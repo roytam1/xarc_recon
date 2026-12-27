@@ -278,9 +278,10 @@ For a match, the distance code is decoded from the following bits:
   spaces (`0x20`), allowing overlapping copies. The history ring is updated
   with each emitted byte.
 
-## 11. Test archive generator
+## 11. Archive creator / test archive generator
 
-`gen_test_arc.c` is standalone and emits a valid ARC archive containing:
+`gen_test_arc.c` is standalone. With no input files it emits a deterministic
+test archive containing:
 
 - `TEST2.BIN` — method 2 stored
 - `TEST3.BIN` — method 3 packed
@@ -290,6 +291,26 @@ For a match, the distance code is decoded from the following bits:
 - `TEST10.BIN` — method 10 squashed literal-only adaptive Huffman stream + RLE
 - `TEST10C.BIN` — method 10 crushed literal-only stream + RLE
 - `TEST11.BIN` — method 11 distilled literal-only Huffman stream
+
+With input files or directories it creates a general ARC/PAK archive:
+
+- Member headers contain DOS timestamps from the source file and CRC-16 of
+  the original bytes.
+- Optional `1A 14` archive header record is written by default (`-n` omits).
+- Directory input is recursive and encoded with `1A 1E` directory records and
+  `1A 1F` pop markers. `-p` preserves relative path components for explicit
+  file inputs as well.
+- Filenames are uppercased and converted to 8.3 form when longer than 12
+  characters.
+- Method selection supports 2, 3, 4, 8, 9, 10 squashed (`-m10`), 10 crushed
+  (`-m10c`) and 11 (`-m11`). Automatic mode encodes with methods 2, 3, 4 and
+  10 squashed and keeps the smallest result.
+- Method 3 uses real RLE encoding. Method 4 uses a generated frequency-based
+  Huffman tree over the RLE-prefiltered stream (including an EOF leaf for
+  empty data), with records laid out as described in section 7.
+- Methods 8, 9, 10 and 11 use valid literal-only encoders for now; the streams
+  decode correctly and can be round-tripped by `xarc_c.exe` and the format
+  decoders, but they do not yet implement full LZ match search.
 
 `xarc_c.exe <archive> /t` verifies all member CRCs by decoding internally
 without writing output files, and prints each member's compression method.
