@@ -5,7 +5,10 @@ IDA listings:
 
 - `XARC.EXE.lst` / `XARC-DOS.EXE.lst` — SEA XARC 7.12
 - `PKUNPAK.EXE.lst` — PKWARE unpacker (method 4 "squeezed")
-- sample archives `ARC.ARC`, `ARCDOS.ARC`, and `PKSQUEEZ.ARC`
+- `PAK.EXE.lst` — NoGate Consulting PAK (methods 0x0A "Crushed" and 0x0B
+  "Distilled")
+- sample archives `ARC.ARC`, `ARCDOS.ARC`, `PKSQUEEZ.ARC`, `GSARC.ARC`,
+  `ARC2PAK1.PAK`, and `INTRECHO.PAK`
 
 All multi-byte integer fields are little-endian unless stated otherwise.
 
@@ -201,7 +204,81 @@ For non-literal token `token`:
 Literal tokens are written directly to the sliding window. The ring output is
 flushed through the RLE post-filter when it fills or at end of stream.
 
-## 10. Test archive generator
+### Method 0x0A — crushed (NoGate PAK)
+
+NoGate PAK uses method code `0x0A` for its own "Crushed" format, distinct from
+SEA XARC's method-10 "Squashed" stream. Both are supported; the extractor
+selects the one whose decoded output matches the member size and CRC-16.
+
+Crushed bitstream details (from PAK.EXE `loc_20AB2`):
+
+- Bits are packed **LSB-first**.
+- Decoder state includes a 0x1F00-entry dictionary (`link`, `symbol`, and
+  usage `count` arrays), a 500-entry (`0x1F4`) history ring of token kinds,
+  and a pending-byte buffer.
+- Initially `shift = 1`, `limit = 2`, `flag = 1`, `node_count = 0`,
+  `prev_token = 0`, and `history_count = 0`.
+- At each token:
+  - If `flag != 0`, read a 1-bit selector. Selector `0` reads an 8-bit raw
+    literal (`token = -raw - 1`); selector `1` reads `shift` bits as a signed
+    16-bit token (`0` is end-of-stream, positive values are dictionary
+    references).
+  - If `flag == 0`, read `shift` bits and subtract `0x100`; `0x100` is
+    end-of-stream, `0x00..0xFF` yield negative literal tokens, and larger
+    values are dictionary references.
+- A positive reference follows dictionary links, emitting each node's symbol
+  and finally a terminator byte derived from the ending non-positive token.
+  The resulting byte list is drained in reverse order through the `0x90` RLE
+  post-filter.
+- After each token except the first, history for the current token is updated
+  in the 500-entry ring. When the count of positive tokens in that ring reaches
+  `0x177`, the `flag` mode switches; changing `flag` recomputes
+  `limit = (1 << shift) - (flag ? 0 : 0x100)`.
+- A new dictionary node is created with `link = prev_token`,
+  `symbol = terminator`, `count = 2`. Node indices start at 1; when the next
+  index reaches `limit`, `shift` increases. At `node_count == 0x1EFF`, a
+  cyclic scan finds a replacement node by decrementing `count` values until a
+  zero is reached or the scan wraps.
+
+## 10. Method 11 — distilled (NoGate PAK)
+
+Distilled is a static-Huffman plus LZSS format with no `0x90` post-filter.
+The compressed payload starts with a small tree description followed by one
+continuous LSB-first bitstream:
+
+1. `u16 node_count` (little-endian, valid range `2..0x275`).
+2. `u8 bit_width` (values `9` and `10` appear in the samples).
+3. `node_count` values of `bit_width` bits each, packed LSB-first. After
+   masking to `bit_width` bits, values below `node_count` are internal pair
+   indices; values at or above `node_count` become leaf values
+   `0x8000 | (value - node_count)`.
+4. Huffman-coded symbols in the same bitstream. Decoding starts at root pair
+   index `node_count - 2`; each bit chooses `table[pair + bit]`. A sign bit
+   set marks a leaf symbol (`table[index] & 0x7FFF`); otherwise the value is
+   the next pair index.
+
+Symbol meanings:
+
+- `0..255`: literal byte.
+- `256`: end of member.
+- `257..`: match token with `length = symbol - 254`.
+
+For a match, the distance code is decoded from the following bits:
+
+- History position is `0x3C + bytes_output_so_far` (saturated at `0xFFFF`).
+- Extra-bit count `dh` is `7` when history position is at least `0x2000`;
+  otherwise `dh = floor(log2(history_position >> 5))` (`0` when
+  `history_position < 0x40`).
+- Peek the next 8 bits (LSB-first) and map through the static 256-byte
+  `d_code` table to a 6-bit code `c`; consume `d_len[c]` bits (3..8), where
+  `d_len` is the 64-byte static table from PAK.EXE.
+- Read `dh` extra bits and compute
+  `distance = ((c << dh) | extra) + 1`.
+- Copy `length` bytes forward from a 0x2000-byte ring history initialized with
+  spaces (`0x20`), allowing overlapping copies. The history ring is updated
+  with each emitted byte.
+
+## 11. Test archive generator
 
 `gen_test_arc.c` is standalone and emits a valid ARC archive containing:
 
@@ -210,7 +287,9 @@ flushed through the RLE post-filter when it fills or at end of stream.
 - `TEST4.BIN` — method 4 squeezed (small two-record Huffman tree)
 - `TEST8.BIN` — method 8 LZW + RLE
 - `TEST9.BIN` — method 9 LZW
-- `TEST10.BIN` — method 10 literal-only adaptive Huffman stream + RLE
+- `TEST10.BIN` — method 10 squashed literal-only adaptive Huffman stream + RLE
+- `TEST10C.BIN` — method 10 crushed literal-only stream + RLE
+- `TEST11.BIN` — method 11 distilled literal-only Huffman stream
 
 `xarc_c.exe <archive> /t` verifies all member CRCs by decoding internally
 without writing output files, and prints each member's compression method.

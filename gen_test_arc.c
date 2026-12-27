@@ -3,7 +3,7 @@
  * reconstruction.
  *
  * Builds a valid ARC archive containing deterministic sample members for
- * methods 2, 3, 4, 8, 9 and 10.
+ * methods 2, 3, 4, 8, 9, 10 (both squashed and crushed) and 11 (distilled).
  *
  * Usage: gen_test_arc [output.arc]
  */
@@ -583,6 +583,135 @@ static int method10_encode_literals(const u8 *in, u32 len, ByteBuf *out)
     return !out->err;
 }
 
+/* Literal-only method-10 crushed encoder (LSB-first, adaptive dictionary
+ * state maintained so the final EOF token uses the current bit width). */
+static int method10c_encode_literals(const u8 *in, u32 len, ByteBuf *out)
+{
+    LsbWriter w;
+    u32 i;
+    u32 shift = 1;
+    u32 limit = 2;
+    u32 node_count = 0;
+    int have_prev = 0;
+
+    lsb_w_init(&w, out);
+    for (i = 0; i < len; i++) {
+        u8 b = in[i];
+        /* flag remains 1 for a literal-only stream: selector 0 + 8 bits */
+        lsb_w_put(&w, 0u, 1);
+        lsb_w_put(&w, (u32)b, 8);
+        if (have_prev) {
+            node_count++;
+            if (node_count >= limit) {
+                shift++;
+                limit = 1u << shift;
+            }
+        }
+        have_prev = 1;
+    }
+    /* EOF token: selector 1 followed by 'shift' zero bits */
+    lsb_w_put(&w, 1u, 1);
+    lsb_w_put(&w, 0u, (int)shift);
+    lsb_w_finish(&w);
+    return !out->err;
+}
+
+/* Method-11 (distilled) literal-only encoder using a balanced 257-leaf
+ * Huffman tree (symbols 0..255 plus EOF symbol 256). */
+#define M11T_LEAVES 257
+#define M11T_NODES 513
+#define M11T_COUNT 512
+
+static int m11t_left[M11T_NODES];
+static int m11t_right[M11T_NODES];
+static int m11t_pair[M11T_NODES];
+static int m11t_sym[M11T_NODES];
+static int m11t_next;
+static u8 m11t_len[M11T_LEAVES];
+static u16 m11t_bits[M11T_LEAVES];
+
+static int m11t_build(int lo, int hi)
+{
+    int id = m11t_next++;
+    if (hi - lo == 1) {
+        m11t_left[id] = -1;
+        m11t_right[id] = -1;
+        m11t_sym[id] = lo;
+        m11t_pair[id] = -1;
+    } else {
+        int mid = lo + (hi - lo) / 2;
+        m11t_sym[id] = -1;
+        m11t_left[id] = m11t_build(lo, mid);
+        m11t_right[id] = m11t_build(mid, hi);
+    }
+    return id;
+}
+
+static void m11t_codes(int node, u32 code, int len)
+{
+    if (m11t_sym[node] >= 0) {
+        m11t_len[m11t_sym[node]] = (u8)len;
+        m11t_bits[m11t_sym[node]] = (u16)code;
+        return;
+    }
+    m11t_codes(m11t_left[node], code, len + 1);
+    m11t_codes(m11t_right[node], code | (1u << len), len + 1);
+}
+
+static int method11_encode_literals(const u8 *in, u32 len, ByteBuf *out)
+{
+    LsbWriter w;
+    static u16 raw_table[M11T_COUNT];
+    int i;
+    int internal_used;
+    u32 j;
+
+    m11t_next = 0;
+    (void)m11t_build(0, M11T_LEAVES);
+    if (m11t_next != M11T_NODES) return 0;
+
+    m11t_pair[0] = M11T_COUNT - 2;
+    internal_used = 0;
+    for (i = 1; i < m11t_next; i++) {
+        if (m11t_sym[i] < 0) {
+            m11t_pair[i] = internal_used;
+            internal_used += 2;
+        }
+    }
+    if (internal_used != M11T_COUNT - 2) return 0;
+
+    for (i = 0; i < M11T_COUNT; i++) raw_table[i] = 0;
+    for (i = 0; i < m11t_next; i++) {
+        if (m11t_sym[i] < 0) {
+            int pair = m11t_pair[i];
+            int lc = m11t_left[i];
+            int rc = m11t_right[i];
+            raw_table[pair] = (m11t_sym[lc] >= 0)
+                ? (u16)(M11T_COUNT + m11t_sym[lc])
+                : (u16)m11t_pair[lc];
+            raw_table[pair + 1] = (m11t_sym[rc] >= 0)
+                ? (u16)(M11T_COUNT + m11t_sym[rc])
+                : (u16)m11t_pair[rc];
+        }
+    }
+
+    m11t_codes(0, 0, 0);
+    bb_putc(out, M11T_COUNT & 0xFF);
+    bb_putc(out, (M11T_COUNT >> 8) & 0xFF);
+    bb_putc(out, 10);
+    lsb_w_init(&w, out);
+    for (i = 0; i < M11T_COUNT; i++) {
+        lsb_w_put(&w, (u32)raw_table[i], 10);
+    }
+    for (j = 0; j < len; j++) {
+        u32 sym = (u32)in[j];
+        lsb_w_put(&w, (u32)m11t_bits[sym], (int)m11t_len[sym]);
+    }
+    lsb_w_put(&w, (u32)m11t_bits[256], (int)m11t_len[256]);
+    lsb_w_finish(&w);
+    return !out->err;
+}
+
 static int write_arc_entry(FILE *fp, int method, const char *name,
                            const u8 *orig, u32 origlen,
                            const u8 *comp, u32 complen)
@@ -652,7 +781,32 @@ static u32 build_test_data(int kind, u8 *buf, u32 cap)
     } else if (kind == 9) {
         n = cap > 2400 ? 2400 : cap;
         for (i = 0; i < n; i++) buf[i] = (u8)((i * 13u + 7u) & 0xFF);
-    } else { /* method 10 */
+    } else if (kind == 11) { /* method 11 distilled */
+        unsigned x = 0x0BADF00Du;
+        n = cap > 2000 ? 2000 : cap;
+        for (i = 0; i < n; i++) {
+            if ((i % 61) >= 55) {
+                buf[i] = (u8)'M';
+            } else {
+                x = x * 1103515245u + 12345u;
+                buf[i] = (u8)((x >> 16) & 0xFF);
+            }
+        }
+    } else if (kind == 12) { /* method 10 crushed */
+        unsigned x = 0x5EED1234u;
+        n = cap > 1100 ? 1100 : cap;
+        for (i = 0; i < n; i++) {
+            if ((i % 97) == 0) {
+                buf[i] = 0x90;
+            } else if ((i % 47) >= 43) {
+                buf[i] = (u8)'c';
+            } else {
+                x = x * 1103515245u + 12345u;
+                buf[i] = (u8)((x >> 16) & 0xFF);
+                if (buf[i] == 0x90) buf[i] = 0x91;
+            }
+        }
+    } else { /* method 10 squashed */
         unsigned x = 0xC0FFEE11u;
         n = cap > 1100 ? 1100 : cap;
         for (i = 0; i < n; i++) {
@@ -689,7 +843,8 @@ static int write_archive_header_record(FILE *fp)
 
 /*
  * Public test helper: create a valid ARC archive exercising methods
- * 2, 3, 8, 9 and 10.  Returns 1 on success, 0 on failure.
+ * 2, 3, 4, 8, 9, 10 (squashed and crushed) and 11.  Returns 1 on success,
+ * 0 on failure.
  */
 int create_test_archive(const char *path)
 {
@@ -790,6 +945,35 @@ int create_test_archive(const char *path)
         bb_free(&mid); bb_free(&comp);
     }
 
+    /* method 10 (NoGate PAK crushed): RLE prefilter + literal stream */
+    {
+        u32 n = build_test_data(12, orig, 4096);
+        bb_init(&mid); bb_init(&comp);
+        rle_encode_buf(orig, n, &mid);
+        if (mid.err ||
+            !method10c_encode_literals(mid.data, mid.len, &comp) ||
+            comp.err ||
+            !write_arc_entry(fp, 10, "TEST10C.BIN", orig, n,
+                             comp.data, comp.len)) {
+            bb_free(&mid); bb_free(&comp);
+            goto done;
+        }
+        bb_free(&mid); bb_free(&comp);
+    }
+
+    /* method 11 (NoGate PAK distilled): literal-only Huffman stream */
+    {
+        u32 n = build_test_data(11, orig, 4096);
+        bb_init(&comp);
+        if (!method11_encode_literals(orig, n, &comp) || comp.err ||
+            !write_arc_entry(fp, 11, "TEST11.BIN", orig, n,
+                             comp.data, comp.len)) {
+            bb_free(&comp);
+            goto done;
+        }
+        bb_free(&comp);
+    }
+
     if (fputc(0x1A, fp) == EOF || fputc(0x00, fp) == EOF) goto done;
     ok = 1;
 
@@ -806,6 +990,8 @@ done:
         printf("  TEST8.BIN   method 8  (crunched + packed)\r\n");
         printf("  TEST9.BIN   method 9  (crunched)\r\n");
         printf("  TEST10.BIN  method 10 (squashed + packed)\r\n");
+        printf("  TEST10C.BIN method 10 (crushed + packed)\r\n");
+        printf("  TEST11.BIN  method 11 (distilled)\r\n");
     } else {
         printf("\r\nFailed to create test archive: %s\r\n", path);
     }

@@ -11,7 +11,8 @@
  *   4  - squeezed (static Huffman tree with packed post-filter)
  *   8  - crunched LZW with packed post-filter
  *   9  - crunched LZW, non-packed
- *   10 - squashed (LZSS + adaptive Huffman + static Huffman + packed filter)
+ *   10 - squashed (SEA XARC) or crushed (NoGate PAK), with packed filter
+ *   11 - distilled (NoGate PAK: LZHUF-style static Huffman + LZSS)
  * Also understands archive header records (0x14, 0x15, 0x20), directory
  * markers (0x1E, 0x1F) and the end marker (0x00).
  */
@@ -615,6 +616,448 @@ static int method10_decode(const u8 *comp, u32 complen, OutSink *sink, RleFilter
 }
 
 /* ------------------------------------------------------------------ */
+/* Method 10 (PAK \"Crushed\")                                          */
+/* ------------------------------------------------------------------ */
+
+#define M10C_MAX 0x1F00
+
+typedef struct {
+    const u8 *data;
+    u32 len;
+    u32 pos;
+    int bitpos;
+    int err;
+} LsbBits;
+
+static void lbr_init(LsbBits *b, const u8 *data, u32 len)
+{
+    b->data = data;
+    b->len = len;
+    b->pos = 0;
+    b->bitpos = 0;
+    b->err = 0;
+}
+
+static int lbr_bit(LsbBits *b)
+{
+    int bit;
+    if (b->pos >= b->len) {
+        b->err = 1;
+        return 0;
+    }
+    bit = (int)((b->data[b->pos] >> b->bitpos) & 1);
+    b->bitpos++;
+    if (b->bitpos == 8) {
+        b->bitpos = 0;
+        b->pos++;
+    }
+    return bit;
+}
+
+static u16 lbr_bits(LsbBits *b, int n)
+{
+    u16 v = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        v = (u16)(v | (u16)((u16)lbr_bit(b) << i));
+    }
+    return v;
+}
+
+static u16 m10c_link[M10C_MAX];
+static u8  m10c_sym[M10C_MAX];
+static u8  m10c_cnt[M10C_MAX];
+static u8  m10c_pend[M10C_MAX];
+static u8  m10c_hist[0x1F4];
+
+static int method10_crushed_decode(const u8 *comp, u32 complen, OutSink *sink)
+{
+    LsbBits br;
+    u8 shift;
+    u16 limit;
+    u8 flag;
+    u16 node_count;
+    u16 prev_value;
+    u16 scan_pos;
+    u16 hist_count;
+    u16 ring_idx;
+    int escape_flag;
+    u8 last_byte;
+    int err;
+
+    memset(m10c_link, 0, sizeof(m10c_link));
+    memset(m10c_sym, 0, sizeof(m10c_sym));
+    memset(m10c_cnt, 0, sizeof(m10c_cnt));
+    memset(m10c_pend, 0, sizeof(m10c_pend));
+    memset(m10c_hist, 0, sizeof(m10c_hist));
+
+    lbr_init(&br, comp, complen);
+    shift = 1;
+    limit = 2;
+    flag = 1;
+    node_count = 0;
+    prev_value = 0;
+    scan_pos = 1;
+    hist_count = 0;
+    ring_idx = 0;
+    escape_flag = 0;
+    last_byte = 0;
+    err = 0;
+
+    while (br.pos < br.len && !br.err && !err) {
+        int n;
+        int sel;
+        u16 raw;
+        u16 value;
+        int sval;
+        u16 si;
+        u16 term;
+        u8 term_byte;
+        u16 pcount;
+        int p;
+
+        n = (int)shift;
+        sel = 0;
+        if (flag != 0) {
+            sel = lbr_bit(&br);
+            if (sel == 0) n = 8;
+        }
+        raw = lbr_bits(&br, n);
+        if (br.err) {
+            err = 1;
+            break;
+        }
+
+        if (flag == 0) {
+            value = (u16)((int)raw - 0x100);
+        } else if (sel == 0) {
+            value = (u16)(-(int)raw - 1);
+        } else {
+            value = raw;
+        }
+        if (value == 0) break;
+        sval = s16(value);
+
+        si = value;
+        if (!((si <= node_count) || (sval <= 0))) si = 0;
+        pcount = 0;
+        while (s16(si) > 0) {
+            m10c_cnt[si] = 4;
+            if (pcount >= M10C_MAX) {
+                err = 1;
+                break;
+            }
+            m10c_pend[pcount++] = m10c_sym[si];
+            si = m10c_link[si];
+        }
+        if (err) break;
+        term = (u16)(-(int)s16(si) - 1);
+        term_byte = (u8)(term & 0xFF);
+        if (pcount >= M10C_MAX) {
+            err = 1;
+            break;
+        }
+        m10c_pend[pcount++] = term_byte;
+
+        for (p = (int)pcount - 1; p >= 0; p--) {
+            u8 b = m10c_pend[p];
+            if (escape_flag) {
+                if (b == 0) {
+                    sink_putc(sink, 0x90);
+                } else {
+                    u16 cnt = (u16)(b - 1);
+                    while (cnt--) sink_putc(sink, (int)last_byte);
+                }
+                escape_flag = 0;
+            } else {
+                if (b == 0x90) {
+                    escape_flag = 1;
+                } else {
+                    last_byte = b;
+                    sink_putc(sink, (int)b);
+                }
+            }
+            if (sink->error) {
+                err = 1;
+                break;
+            }
+        }
+        if (err) break;
+
+        if (prev_value != 0) {
+            int pred;
+            u16 node;
+
+            if (m10c_hist[ring_idx] != 0) hist_count--;
+            if (sval > 0) {
+                m10c_hist[ring_idx] = 1;
+                hist_count++;
+            } else {
+                m10c_hist[ring_idx] = 0;
+            }
+            ring_idx++;
+            if (ring_idx > 0x1F3) ring_idx = 0;
+            pred = (hist_count < 0x177) ? 1 : 0;
+            if (pred != (int)flag) {
+                flag = (u8)(1 - (int)flag);
+                limit = (u16)(1u << shift);
+                if (flag == 0) limit = (u16)(limit - 0x100u);
+            }
+
+            if (node_count == 0x1EFF) {
+                u16 si2 = scan_pos;
+                u16 minv = 0x101;
+                u16 new_idx = 0;
+                for (;;) {
+                    u8 c;
+                    si2++;
+                    if (si2 > 0x1EFF) si2 = 1;
+                    c = m10c_cnt[si2];
+                    if ((u16)c < minv) {
+                        new_idx = si2;
+                        minv = (u16)c;
+                    }
+                    c = (u8)(c - 1);
+                    m10c_cnt[si2] = c;
+                    if (c == 0 || si2 == scan_pos) break;
+                }
+                scan_pos = si2;
+                node = new_idx;
+            } else {
+                node_count++;
+                node = node_count;
+                if (node >= limit) {
+                    if (shift < 15) shift++;
+                    limit = (u16)(1u << shift);
+                    if (flag == 0) limit = (u16)(limit - 0x100u);
+                }
+            }
+            m10c_link[node] = prev_value;
+            m10c_sym[node] = term_byte;
+            m10c_cnt[node] = 2;
+        }
+        prev_value = value;
+    }
+
+    return (!err && !br.err && !sink->error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Method 11 (PAK \"Distilled\")                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const u8 *data;
+    u32 len;
+    u32 bitpos;
+    int err;
+} M11Bits;
+
+static void m11b_init(M11Bits *b, const u8 *data, u32 len)
+{
+    b->data = data;
+    b->len = len;
+    b->bitpos = 0;
+    b->err = 0;
+}
+
+static int m11b_bit(M11Bits *b)
+{
+    u32 bytepos;
+    int shift;
+    int bit;
+    bytepos = b->bitpos >> 3;
+    shift = (int)(b->bitpos & 7);
+    b->bitpos++;
+    if (bytepos >= b->len) {
+        b->err = 1;
+        return 0;
+    }
+    bit = (int)((b->data[bytepos] >> shift) & 1);
+    return bit;
+}
+
+static u16 m11b_bits(M11Bits *b, int n)
+{
+    u16 v = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        v = (u16)(v | (u16)((u16)m11b_bit(b) << i));
+    }
+    return v;
+}
+
+static u16 m11b_peek8(M11Bits *b)
+{
+    u32 p;
+    u16 v;
+    int i;
+    p = b->bitpos;
+    v = 0;
+    for (i = 0; i < 8; i++) {
+        u32 bytepos = p >> 3;
+        int shift = (int)(p & 7);
+        if (bytepos < b->len) {
+            v = (u16)(v | (u16)((u16)((b->data[bytepos] >> shift) & 1) << i));
+        }
+        p++;
+    }
+    return v;
+}
+
+static void m11b_consume(M11Bits *b, int n)
+{
+    b->bitpos += (u32)n;
+    if (b->bitpos > b->len * 8u) b->err = 1;
+}
+
+static const u8 m11_d_len[64] = {
+    0x03, 0x04, 0x04, 0x04, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x06, 0x06, 0x06, 0x06,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08
+};
+
+static const u8 m11_d_code[256] = {
+    0x00, 0x04, 0x01, 0x18, 0x02, 0x0C, 0x05, 0x19, 0x00, 0x0D, 0x06, 0x1A, 0x03, 0x0E, 0x07, 0x30,
+    0x00, 0x08, 0x01, 0x1B, 0x02, 0x0F, 0x09, 0x1C, 0x00, 0x10, 0x0A, 0x1D, 0x03, 0x11, 0x0B, 0x31,
+    0x00, 0x04, 0x01, 0x1E, 0x02, 0x12, 0x05, 0x1F, 0x00, 0x13, 0x06, 0x20, 0x03, 0x14, 0x07, 0x32,
+    0x00, 0x08, 0x01, 0x21, 0x02, 0x15, 0x09, 0x22, 0x00, 0x16, 0x0A, 0x23, 0x03, 0x17, 0x0B, 0x33,
+    0x00, 0x04, 0x01, 0x24, 0x02, 0x0C, 0x05, 0x25, 0x00, 0x0D, 0x06, 0x26, 0x03, 0x0E, 0x07, 0x34,
+    0x00, 0x08, 0x01, 0x27, 0x02, 0x0F, 0x09, 0x28, 0x00, 0x10, 0x0A, 0x29, 0x03, 0x11, 0x0B, 0x35,
+    0x00, 0x04, 0x01, 0x2A, 0x02, 0x12, 0x05, 0x2B, 0x00, 0x13, 0x06, 0x2C, 0x03, 0x14, 0x07, 0x36,
+    0x00, 0x08, 0x01, 0x2D, 0x02, 0x15, 0x09, 0x2E, 0x00, 0x16, 0x0A, 0x2F, 0x03, 0x17, 0x0B, 0x37,
+    0x00, 0x04, 0x01, 0x18, 0x02, 0x0C, 0x05, 0x19, 0x00, 0x0D, 0x06, 0x1A, 0x03, 0x0E, 0x07, 0x38,
+    0x00, 0x08, 0x01, 0x1B, 0x02, 0x0F, 0x09, 0x1C, 0x00, 0x10, 0x0A, 0x1D, 0x03, 0x11, 0x0B, 0x39,
+    0x00, 0x04, 0x01, 0x1E, 0x02, 0x12, 0x05, 0x1F, 0x00, 0x13, 0x06, 0x20, 0x03, 0x14, 0x07, 0x3A,
+    0x00, 0x08, 0x01, 0x21, 0x02, 0x15, 0x09, 0x22, 0x00, 0x16, 0x0A, 0x23, 0x03, 0x17, 0x0B, 0x3B,
+    0x00, 0x04, 0x01, 0x24, 0x02, 0x0C, 0x05, 0x25, 0x00, 0x0D, 0x06, 0x26, 0x03, 0x0E, 0x07, 0x3C,
+    0x00, 0x08, 0x01, 0x27, 0x02, 0x0F, 0x09, 0x28, 0x00, 0x10, 0x0A, 0x29, 0x03, 0x11, 0x0B, 0x3D,
+    0x00, 0x04, 0x01, 0x2A, 0x02, 0x12, 0x05, 0x2B, 0x00, 0x13, 0x06, 0x2C, 0x03, 0x14, 0x07, 0x3E,
+    0x00, 0x08, 0x01, 0x2D, 0x02, 0x15, 0x09, 0x2E, 0x00, 0x16, 0x0A, 0x2F, 0x03, 0x17, 0x0B, 0x3F
+};
+
+#define M11_RING 0x2000
+#define M11_MAXNODES 0x275
+
+static int method11_decode(const u8 *comp, u32 complen, OutSink *sink)
+{
+    static u16 table[M11_MAXNODES];
+    static u8 ring[M11_RING];
+    M11Bits br;
+    u32 count;
+    u32 i;
+    int bh;
+    int err;
+    u32 out_total;
+    u32 write_pos;
+
+    if (complen < 3) return 0;
+    count = (u32)comp[0] | ((u32)comp[1] << 8);
+    if (count < 2 || count > M11_MAXNODES) return 0;
+    bh = (int)comp[2];
+    if (bh < 1 || bh > 16) return 0;
+
+    m11b_init(&br, comp, complen);
+    br.bitpos = 24;
+    for (i = 0; i < count; i++) {
+        u16 raw = m11b_bits(&br, bh);
+        u16 mask = (u16)(0xFFFFu >> (16 - bh));
+        u16 a = (u16)(raw & mask);
+        if (a >= (u16)count) a = (u16)(a + (u16)(0x8000u - (u16)count));
+        table[i] = a;
+        if (br.err) return 0;
+    }
+
+    memset(ring, 0x20, sizeof(ring));
+    out_total = 0;
+    write_pos = 0;
+    err = 0;
+
+    for (;;) {
+        u16 di;
+        u16 idx;
+        u16 sym;
+        int bit;
+
+        di = (u16)(count - 2);
+        for (;;) {
+            bit = m11b_bit(&br);
+            if (br.err) {
+                err = 1;
+                break;
+            }
+            idx = (u16)(di + (u16)bit);
+            if ((u32)idx >= count) {
+                err = 1;
+                break;
+            }
+            di = table[idx];
+            if (di & 0x8000) break;
+        }
+        if (err) break;
+
+        sym = (u16)(di & 0x7FFF);
+        if (sym < 256) {
+            ring[write_pos] = (u8)sym;
+            write_pos = (write_pos + 1) & (M11_RING - 1);
+            out_total++;
+            sink_putc(sink, (int)sym);
+        } else if (sym == 256) {
+            break;
+        } else {
+            u32 length = (u32)sym - 254u;
+            u32 hist = out_total + 0x3Cu;
+            int dh;
+            u16 pk;
+            u8 ci;
+            int clen;
+            u16 extra;
+            u32 dist;
+            u32 j;
+
+            if (hist > 0xFFFFu) hist = 0xFFFFu;
+            if (hist >= 0x2000u) {
+                dh = 7;
+            } else {
+                u32 x = hist >> 5;
+                if (x == 0) {
+                    dh = 0;
+                } else {
+                    dh = 0;
+                    while ((x >>= 1) != 0) dh++;
+                }
+            }
+
+            pk = m11b_peek8(&br);
+            ci = m11_d_code[pk];
+            clen = (int)m11_d_len[ci];
+            m11b_consume(&br, clen);
+            extra = (dh > 0) ? m11b_bits(&br, dh) : 0;
+            if (br.err) {
+                err = 1;
+                break;
+            }
+            dist = (((u32)ci << dh) | (u32)extra) + 1u;
+            for (j = 0; j < length; j++) {
+                u32 src = (write_pos + M11_RING - dist) & (M11_RING - 1);
+                u8 b = ring[src];
+                ring[write_pos] = b;
+                write_pos = (write_pos + 1) & (M11_RING - 1);
+                out_total++;
+                sink_putc(sink, (int)b);
+            }
+        }
+        if (sink->error) {
+            err = 1;
+            break;
+        }
+    }
+
+    return (!err && !sink->error);
+}
+
+/* ------------------------------------------------------------------ */
 /* Methods 8 and 9 - Crunched LZW                                     */
 /* ------------------------------------------------------------------ */
 
@@ -974,7 +1417,7 @@ static int decrypt_buffer(u8 *buf, u32 len)
  */
 static int extract_member(const u8 *comp, u32 csize, int method,
                           const char *outpath, u16 expected_crc,
-                          int test_only)
+                          u32 expected_size, int test_only)
 {
     FILE *out = NULL;
     OutSink sink;
@@ -1003,7 +1446,20 @@ static int extract_member(const u8 *comp, u32 csize, int method,
     } else if (method == 8 || method == 9) {
         ok = method_lzw_decode(comp, csize, method, &sink, &rle);
     } else if (method == 10) {
-        ok = method10_decode(comp, csize, &sink, &rle);
+        OutSink trial;
+        RleFilter trle;
+        int old_ok;
+        sink_init(&trial, NULL);
+        rle_init(&trle, &trial);
+        old_ok = method10_decode(comp, csize, &trial, &trle);
+        if (old_ok && !trial.error && trial.total == expected_size &&
+            trial.crc == expected_crc) {
+            ok = method10_decode(comp, csize, &sink, &rle);
+        } else {
+            ok = method10_crushed_decode(comp, csize, &sink);
+        }
+    } else if (method == 11) {
+        ok = method11_decode(comp, csize, &sink);
     } else {
         ok = 0;
     }
@@ -1034,7 +1490,8 @@ static const char *method_name(int method)
     case 4:  return "squeezed";
     case 8:  return "crunched (packed)";
     case 9:  return "crunched";
-    case 10: return "squashed (packed)";
+    case 10: return "squashed/crushed (packed)";
+    case 11: return "distilled";
     default: return "unknown";
     }
 }
@@ -1213,7 +1670,7 @@ int main(int argc, char *argv[])
         }
 
         if (method != 2 && method != 3 && method != 4 && method != 8 &&
-            method != 9 && method != 10) {
+            method != 9 && method != 10 && method != 11) {
             if (!quiet_flag)
                 printf("\r\nThe compressed file contains unsupported data types.\r\n");
             status = 1;
@@ -1290,7 +1747,8 @@ int main(int argc, char *argv[])
         }
 
         if (!test_flag) make_parent_dirs(outpath);
-        if (!extract_member(comp, csize, method, outpath, crc, test_flag)) {
+        if (!extract_member(comp, csize, method, outpath, crc, origsize,
+                            test_flag)) {
             status = 1;
             free(comp);
             if (!test_flag) break;
@@ -1300,7 +1758,6 @@ int main(int argc, char *argv[])
             printf("      CRC OK: %s (%lu bytes)\r\n", outpath, origsize);
         }
         free(comp);
-        (void)origsize;
     }
 
     fclose(fp);

@@ -6,7 +6,7 @@ unpacker, derived from the supplied OS/2 (`XARC.EXE.lst`) and DOS
 
 `gen_test_arc.c` is a separate standalone test archive generator. It creates
 an ARC archive containing deterministic sample members for methods 2, 3, 4, 8,
-9 and 10.
+9, 10 (both squashed and crushed) and 11 (distilled).
 
 Supported compression methods:
 
@@ -15,8 +15,11 @@ Supported compression methods:
 - method 4: squeezed (static Huffman tree with 0x90 packed post-filter)
 - method 8: crunched LZW with packed post-filter
 - method 9: crunched LZW, non-packed
-- method 10: squashed LZSS with adaptive Huffman literals/lengths and static
-  Huffman distances, with packed post-filter
+- method 10: squashed (SEA XARC LZSS with adaptive Huffman literals/lengths
+  and static Huffman distances) or crushed (NoGate PAK adaptive
+  dictionary/token code), both with packed post-filter
+- method 11: distilled (NoGate PAK LZHUF-style static Huffman + LZSS, no packed
+  post-filter)
 
 Archive headers (0x14, 0x15, 0x20), directory entries (0x1E/0x1F), CRC-16
 checking, `/o`, `/q`, `/g<password>`, `/t` archive integrity testing, path
@@ -68,6 +71,9 @@ xarc_c.exe ARC.ARC /o outdir
 xarc_c.exe ARCDOS.ARC /q /o outdir
 xarc_c.exe ARC.ARC /t
 xarc_c.exe ARCDOS.ARC /t /q
+xarc_c.exe GSARC.ARC /t
+xarc_c.exe ARC2PAK1.PAK /t
+xarc_c.exe INTRECHO.PAK /t
 ```
 
 ## Standalone test archive generator
@@ -84,6 +90,8 @@ Default output is `xarc_test.arc`. The generated archive contains:
 - `TEST8.BIN` method 8 crunched + packed
 - `TEST9.BIN` method 9 crunched
 - `TEST10.BIN` method 10 squashed + packed
+- `TEST10C.BIN` method 10 crushed + packed
+- `TEST11.BIN` method 11 distilled
 
 Example:
 
