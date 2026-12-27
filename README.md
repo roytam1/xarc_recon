@@ -1,0 +1,92 @@
+# xarc C89 reconstruction
+
+`xarc.c` is a portable C89 reconstruction of the SEA XARC 7.12 ARC archive
+unpacker, derived from the supplied OS/2 (`XARC.EXE.lst`) and DOS
+(`XARC-DOS.EXE.lst`) IDA disassembly listings.
+
+`gen_test_arc.c` is a separate standalone test archive generator. It creates
+an ARC archive containing deterministic sample members for methods 2, 3, 8,
+9 and 10.
+
+Supported compression methods:
+
+- method 2: stored (optionally garbled with `/g<password>`)
+- method 3: packed (0x90 RLE escape)
+- method 8: crunched LZW with packed post-filter
+- method 9: crunched LZW, non-packed
+- method 10: squashed LZSS with adaptive Huffman literals/lengths and static
+  Huffman distances, with packed post-filter
+
+Archive headers (0x14, 0x15, 0x20), directory entries (0x1E/0x1F), CRC-16
+checking, `/o`, `/q`, `/g<password>`, `/t` archive integrity testing, path
+and filename template arguments are handled.
+
+## Build
+
+With MinGW-w64 GCC (add `C:\msys64\mingw64\bin` to `PATH`):
+
+```sh
+mingw32-make
+```
+
+or directly:
+
+```sh
+gcc -std=c89 -pedantic -Wall -Wextra -O2 -o xarc_c.exe xarc.c
+gcc -std=c89 -pedantic -Wall -Wextra -O2 -o gen_test_arc.exe gen_test_arc.c
+```
+
+MSVC6 compatibility was also verified:
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\VC98\Bin\VCVARS32.BAT"
+cl /nologo /TC /W3 /c /Foxarc_c_msvc.obj xarc.c
+link /nologo xarc_c_msvc.obj /out:xarc_c_msvc.exe
+cl /nologo /TC /W3 /c /Fogen_test_arc_msvc.obj gen_test_arc.c
+link /nologo gen_test_arc_msvc.obj /out:gen_test_arc_msvc.exe
+```
+
+## Usage
+
+```text
+xarc_c.exe <archive name> [/o] [/q] [/g<password>] [<path>] [<template>]
+```
+
+Options:
+
+- `/o` overwrite existing extracted files without prompting
+- `/q` quiet mode
+- `/g<password>` decrypt a garbled archive (XOR password stream)
+- `/t` test existing archive members: decompress to CRC check only, without
+  extracting or creating output files
+
+Examples:
+
+```text
+xarc_c.exe ARC.ARC /o outdir
+xarc_c.exe ARCDOS.ARC /q /o outdir
+xarc_c.exe ARC.ARC /t
+xarc_c.exe ARCDOS.ARC /t /q
+```
+
+## Standalone test archive generator
+
+```text
+gen_test_arc.exe [output.arc]
+```
+
+Default output is `xarc_test.arc`. The generated archive contains:
+
+- `TEST2.BIN` method 2 stored
+- `TEST3.BIN` method 3 packed
+- `TEST8.BIN` method 8 crunched + packed
+- `TEST9.BIN` method 9 crunched
+- `TEST10.BIN` method 10 squashed + packed
+
+Example:
+
+```text
+gen_test_arc.exe test.arc
+xarc_c.exe test.arc /t
+xarc_c.exe test.arc /o testout
+```
